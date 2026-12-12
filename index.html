@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>WebAR CAD/CAE Инспектор Сборки (QR 6DoF)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { overflow: hidden; background: #121417; color: #f0f2f5; }
+    #ar-video { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: cover; z-index: 0; display: none; }
+    #viewport { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 1; }
+    .top-bar { position: fixed; top: 12px; left: 12px; right: 12px; z-index: 10; display: flex; justify-content: space-between; align-items: center; gap: 8px; pointer-events: none; }
+    .badge { background: rgba(24, 28, 34, 0.85); backdrop-filter: blur(8px); border: 1px solid rgba(255,255,255,0.12); border-radius: 10px; padding: 8px 12px; font-size: 13px; pointer-events: auto; }
+    .badge strong { color: #4da3ff; }
+    .controls { position: fixed; bottom: 16px; left: 12px; right: 12px; z-index: 10; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+    .btn-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; background: rgba(24, 28, 34, 0.88); backdrop-filter: blur(10px); padding: 8px; border-radius: 14px; border: 1px solid rgba(255,255,255,0.12); pointer-events: auto; }
+    button { background: #262c36; color: #e4e7eb; border: 1px solid rgba(255,255,255,0.1); padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; transition: 0.15s; }
+    button.active { background: #1f6feb; color: #fff; border-color: #58a6ff; }
+    button.ar-btn { background: #238636; color: #fff; border-color: #3fb950; }
+    button.ar-btn.active { background: #da3633; border-color: #f85149; }
+    .tree-panel { position: fixed; top: 60px; right: 12px; width: 230px; max-height: 55vh; overflow-y: auto; z-index: 10; background: rgba(24, 28, 34, 0.9); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.12); border-radius: 12px; padding: 10px; display: none; }
+    .tree-panel.open { display: block; }
+    .part-item { display: flex; align-items: center; justify-content: space-between; padding: 6px 8px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+    .part-item.hidden-part { opacity: 0.45; text-decoration: line-through; }
+  </style>
+  <script src="https://jsdelivr.net"></script>
+  <script src="https://jsdelivr.net"></script>
+  <script src="https://jsdelivr.net"></script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com",
+        "three/addons/": "https://unpkg.com"
+      }
+    }
+  </script>
+</head>
+
+
+<body>
+  <video id="ar-video" playsinline muted></video>
+  <canvas id="qr-canvas" style="display:none;"></canvas>
+  <div id="viewport"></div>
+
+  <div class="top-bar">
+    <div class="badge">Сборка: <strong id="model-name">Демо-узел (Редуктор)</strong></div>
+    <button id="toggle-tree-btn" class="badge">Детали (4)</button>
+  </div>
+
+  <div id="tree-panel" class="tree-panel">
+    <div style="font-size:12px; color:#8b949e; margin-bottom:8px;">Состав сборки (тап — скрыть)</div>
+    <div id="parts-list"></div>
+  </div>
+
+  <div class="controls">
+    <div class="btn-row">
+      <button id="ar-toggle-btn" class="ar-btn">Включить AR (Камера)</button>
+      <button id="xray-btn">Рентген</button>
+      <button id="reset-view-btn">Сброс вида</button>
+    </div>
+    <div class="btn-row">
+      <span style="font-size:12px; color:#8b949e; align-self:center; padding:0 4px;">Разрез:</span>
+      <button class="clip-btn active" data-mode="none">Нет</button>
+      <button class="clip-btn" data-mode="half">1/2 (X)</button>
+      <button class="clip-btn" data-mode="quarter">1/4 (X,Y)</button>
+      <button class="clip-btn" data-mode="eighth">1/8 (X,Y,Z)</button>
+    </div>
+  </div>
+
+
+    <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+    import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+
+    const params = new URLSearchParams(window.location.search);
+    const modelUrl = params.get('model');
+    const QR_SIZE_MM = 35.0; // Физический размер QR-кода на чертеже (мм)
+
+    let isARMode = false, isXRay = false, positSolver = null, videoStream = null;
+    const assemblyGroup = new THREE.Group();
+    const partsRegistry = [];
+
+    const planeX = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+    const planeY = new THREE.Plane(new THREE.Vector3(0, -1, 0), 0);
+    const planeZ = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x16191e);
+
+    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.01, 100);
+    camera.position.set(2.5, 2.0, 2.8);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.localClippingEnabled = true;
+    document.getElementById('viewport').appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.8));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 1.2);
+    dirLight.position.set(5, 8, 5);
+    scene.add(dirLight);
+
+    const grid = new THREE.GridHelper(4, 16, 0x3b4252, 0x242933);
+    grid.position.y = -0.8;
+    scene.add(grid, assemblyGroup);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+
+    function loadAssembly() {
+      if (modelUrl) {
+        document.getElementById('model-name').textContent = modelUrl.split('/').pop();
+        const loader = new GLTFLoader();
+        const draco = new DRACOLoader();
+        draco.setDecoderPath('https://gstatic.com');
+        loader.setDRACOLoader(draco);
+        loader.load(modelUrl, (gltf) => registerModel(gltf.scene));
+      } else {
+        const demo = new THREE.Group();
+        const partsData = [
+          { name: '01_Корпус', geo: new THREE.CylinderGeometry(0.9, 0.9, 1.2, 48), color: 0x4a7ab5, y: 0 },
+          { name: '02_Втулка', geo: new THREE.CylinderGeometry(0.55, 0.55, 1.35, 36), color: 0xd49b35, y: 0 },
+          { name: '03_Вал', geo: new THREE.CylinderGeometry(0.28, 0.28, 1.9, 32), color: 0xcfd6de, y: 0 },
+          { name: '04_Крышка', geo: new THREE.CylinderGeometry(0.98, 0.98, 0.22, 48), color: 0x3b8c6e, y: 0.68 }
+        ];
+        partsData.forEach(p => {
+          const mat = new THREE.MeshStandardMaterial({ color: p.color, metalness: 0.4, roughness: 0.4, side: THREE.DoubleSide });
+          const mesh = new THREE.Mesh(p.geo, mat);
+          mesh.name = p.name;
+          mesh.position.y = p.y;
+          demo.add(mesh);
+        });
+        registerModel(demo);
+      }
+    }
+
+    function registerModel(rootObj) {
+      const box = new THREE.Box3().setFromObject(rootObj);
+      const center = box.getCenter(new THREE.Vector3());
+      const scale = 1.5 / (Math.max(...box.getSize(new THREE.Vector3()).toArray()) || 1);
+      rootObj.position.sub(center).multiplyScalar(scale);
+      rootObj.scale.setScalar(scale);
+      assemblyGroup.add(rootObj);
+
+      const list = document.getElementById('parts-list');
+      list.innerHTML = '';
+      rootObj.traverse((child) => {
+        if (child.isMesh) {
+          child.material = child.material.clone();
+          child.material.side = THREE.DoubleSide;
+          partsRegistry.push({ mesh: child, origOpacity: child.material.opacity, origTransp: child.material.transparent });
+
+          const item = document.createElement('div');
+          item.className = 'part-item';
+          item.innerHTML = `<span>${child.name || 'Деталь'}</span><span>👁</span>`;
+          item.onclick = () => {
+            child.visible = !child.visible;
+            item.classList.toggle('hidden-part', !child.visible);
+          };
+          list.appendChild(item);
+        }
+      });
+      document.getElementById('toggle-tree-btn').textContent = `Детали (${partsRegistry.length})`;
+    }
+
+
+    const videoEl = document.getElementById('ar-video');
+    const qrCanvas = document.getElementById('qr-canvas');
+    const qrCtx = qrCanvas.getContext('2d', { willReadFrequently: true });
+
+    function trackQRCodeInFrame() {
+      if (videoEl.readyState !== videoEl.HAVE_ENOUGH_DATA) return;
+      const w = 480; // Оптимальное разрешение для быстрого поиска (60 FPS)
+      const h = Math.round(w * (videoEl.videoHeight / videoEl.videoWidth)) || 360;
+      qrCanvas.width = w; qrCanvas.height = h;
+      qrCtx.drawImage(videoEl, 0, 0, w, h);
+
+      const imgData = qrCtx.getImageData(0, 0, w, h);
+      const code = jsQR(imgData.data, w, h, { inversionAttempts: 'dontInvert' });
+
+      if (code && code.location && code.location.bottomRightAlignmentPattern) {
+        const loc = code.location;
+        const toCenter = (pt) => ({ x: pt.x - w / 2, y: h / 2 - pt.y });
+        const corners = [
+          toCenter(loc.topLeftFinderPattern),
+          toCenter(loc.topRightFinderPattern),
+          toCenter(loc.bottomRightAlignmentPattern),
+          toCenter(loc.bottomLeftFinderPattern)
+        ];
+
+        if (!positSolver) positSolver = new POS.Posit(QR_SIZE_MM, w);
+        const pose = positSolver.pose(corners);
+        if (pose) {
+          const r = pose.bestRotation, t = pose.bestTranslation;
+          const m = new THREE.Matrix4().set(
+            r[0][0], r[0][1], r[0][2], 0,
+            -r[1][0], -r[1][1], -r[1][2], 0,
+            -r[2][0], -r[2][1], -r[2][2], 0, 0, 0, 0, 1
+          );
+          assemblyGroup.visible = true;
+          assemblyGroup.position.lerp(new THREE.Vector3(t[0], -t[1], -t[2]).multiplyScalar(0.025), 0.25);
+          assemblyGroup.quaternion.slerp(new THREE.Quaternion().setFromRotationMatrix(m), 0.25);
+        }
+      }
+    }
+
+
+    document.querySelectorAll('.clip-btn').forEach(btn => {
+      btn.onclick = () => {
+        document.querySelectorAll('.clip-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const mode = btn.dataset.mode;
+        renderer.clippingPlanes = mode === 'half' ? [planeX] : mode === 'quarter' ? [planeX, planeY] : mode === 'eighth' ? [planeX, planeY, planeZ] : [];
+      };
+    });
+
+    document.getElementById('xray-btn').onclick = (e) => {
+      isXRay = !isXRay;
+      e.target.classList.toggle('active', isXRay);
+      partsRegistry.forEach(p => {
+        p.mesh.material.transparent = isXRay ? true : p.origTransp;
+        p.mesh.material.opacity = isXRay ? 0.35 : p.origOpacity;
+        p.mesh.material.needsUpdate = true;
+      });
+    };
+
+    document.getElementById('toggle-tree-btn').onclick = () => document.getElementById('tree-panel').classList.toggle('open');
+
+    document.getElementById('reset-view-btn').onclick = () => {
+      camera.position.set(2.5, 2.0, 2.8);
+      controls.target.set(0, 0, 0);
+      assemblyGroup.position.set(0, 0, 0);
+      assemblyGroup.rotation.set(0, 0, 0);
+    };
+
+    document.getElementById('ar-toggle-btn').onclick = async (e) => {
+      if (!isARMode) {
+        try {
+          videoStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+          videoEl.srcObject = videoStream;
+          await videoEl.play();
+          isARMode = true;
+          videoEl.style.display = 'block';
+          scene.background = null;
+          grid.visible = false;
+          controls.enabled = false;
+          camera.position.set(0, 0, 0);
+          camera.rotation.set(0, 0, 0);
+          e.target.textContent = 'Выключить AR';
+          e.target.classList.add('active');
+        } catch (err) { alert('Нет доступа к камере (нужен HTTPS).'); }
+      } else {
+        if (videoStream) videoStream.getTracks().forEach(t => t.stop());
+        isARMode = false;
+        videoEl.style.display = 'none';
+        scene.background = new THREE.Color(0x16191e);
+        grid.visible = true;
+        controls.enabled = true;
+        document.getElementById('reset-view-btn').click();
+        e.target.textContent = 'Включить AR (Камера)';
+        e.target.classList.remove('active');
+      }
+    };
+
+    function animate() {
+      requestAnimationFrame(animate);
+      if (isARMode) { trackQRCodeInFrame(); } else { controls.update(); }
+      renderer.render(scene, camera);
+    }
+
+    loadAssembly();
+    animate();
+  </script>
+</body>
+</html>

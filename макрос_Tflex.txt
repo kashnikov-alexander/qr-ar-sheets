@@ -1,0 +1,112 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Drawing;
+using TFlex;
+using TFlex.Model;
+using TFlex.Model.Model2D;
+using TFlex.Model.Model3D;
+using QRCoder; // NuGet-пакет QRCoder
+
+namespace TFlexWebAR
+{
+    public class WebARExporter
+    {
+        // Путь к локальной папке вашего Git-репозитория
+        private const string GitRepoPath = @"C:\Projects\cad-webar-viewer";
+        // Базовый адрес вашего сайта на GitHub Pages
+        private const string BaseWebUrl = "https://github.io";
+
+        public static void Run()
+        {
+            Document doc = TFlex.Application.ActiveDocument;
+            if (doc == null) return;
+
+            // Считываем переменную "Обозначение" из штампа (если пусто — берем имя файла)
+            string partCode = "assembly_01";
+            Variable codeVar = doc.FindVariable("Обозначение");
+            if (codeVar != null && !string.IsNullOrWhiteSpace(codeVar.TextValue))
+            {
+                partCode = codeVar.TextValue.Replace(" ", "_").Replace("/", "-");
+            }
+            else
+            {
+                partCode = Path.GetFileNameWithoutExtension(doc.FileName);
+            }
+
+            string relGlbPath = $"models/{partCode}.glb";
+            string fullGlbPath = Path.Combine(GitRepoPath, "models", $"{partCode}.glb");
+
+            Directory.CreateDirectory(Path.GetDirectoryName(fullGlbPath));
+
+            // Настройка и запуск экспорта в GLB
+            ExportToGLTF export = new ExportToGLTF(doc);
+            export.ExportMode = ExportToGLTF.Mode.GLB;
+            export.SaveHierarchy = true; // Сохраняем дерево сборки для Three.js
+            export.Export(fullGlbPath);
+
+            // Формируем целевую ссылку для смартфона
+            string targetUrl = $"{BaseWebUrl}?model={relGlbPath}";
+            string qrImagePath = Path.Combine(GitRepoPath, "temp_qr.png");
+
+            GenerateQrImage(targetUrl, qrImagePath);
+            InsertQrToDrawing(doc, qrImagePath);
+            PushToGit(partCode);
+        }
+
+        private static void GenerateQrImage(string url, string savePath)
+        {
+            using (QRCodeGenerator qrGen = new QRCodeGenerator())
+            using (QRCodeData qrData = qrGen.CreateQrCode(url, QRCodeGenerator.ECCLevel.Q))
+            using (QRCode qrCode = new QRCode(qrData))
+            {
+                // Генерируем матрицу 20 пикселей на модуль с белой рамкой (true)
+                using (Bitmap qrBitmap = qrCode.GetGraphic(20, Color.Black, Color.White, true))
+                {
+                    qrBitmap.Save(savePath, System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+        }
+
+        private static void InsertQrToDrawing(Document doc, string imagePath)
+        {
+            doc.BeginChanges("Вставка WebAR QR-кода");
+            try
+            {
+                // Берем первую страницу чертежа
+                Page targetPage = null;
+                foreach (Page p in doc.GetPages())
+                {
+                    if (p.PageType == PageType.Normal) { targetPage = p; break; }
+                }
+
+                if (targetPage != null)
+                {
+                    // Создаем объект "Картинка" в координатах (X=160 мм, Y=65 мм)
+                    PictureObject pic = new PictureObject(targetPage);
+                    pic.PicturePath = imagePath;
+                    pic.Position = new TFlex.Drawing.Point(160, 65);
+                    pic.Scale = 0.25; // Масштабируем до ~25x25 мм под штамп
+                }
+                doc.EndChanges();
+            }
+            catch
+            {
+                doc.CancelChanges();
+            }
+        }
+
+        private static void PushToGit(string partCode)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                WorkingDirectory = GitRepoPath,
+                Arguments = $"/C git add models/{partCode}.glb && git commit -m \"Update {partCode}\" && git push",
+                WindowStyle = ProcessWindowStyle.Hidden,
+                CreateNoWindow = true
+            };
+            Process.Start(psi);
+        }
+    }
+}
